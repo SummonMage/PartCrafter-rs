@@ -34,12 +34,19 @@ pub(super) fn extract(
         ensure!(values.iter().all(|v| v.is_finite()), "non-finite decoder logit");
         field.extend(values);
     }
+    // Ask mcubes for topology only. Unit signs preserve its < 0 test, and a
+    // doubled grid puts every crossing at an exact integer edge midpoint.
+    // This avoids comparing floats interpolated in opposite directions.
+    let signs = field
+        .iter()
+        .map(|&v| if v < 0. { -1. } else { 1. })
+        .collect();
     let grid = MarchingCubes::new(
         (n, n, n),
-        (step, step, step),
+        (2., 2., 2.),
         (1., 1., 1.),
-        [-BOUND; 3].into(),
-        field,
+        [0.; 3].into(),
+        signs,
         0.,
     )?;
     // Occupied points have positive logits, the opposite of mcubes' SDF convention.
@@ -47,15 +54,31 @@ pub(super) fn extract(
     let mut positions = Vec::new();
     let mut faces = Vec::new();
     let mut ids = HashMap::new();
-    // mcubes emits triangle soup. Share vertices along coincident edges.
+    let sample = |[x, y, z]: [usize; 3]| field[x + n * (y + n * z)];
     for tri in surface.indices.chunks_exact(3) {
         let mut face = [0; 3];
         for (id, &index) in face.iter_mut().zip(tri) {
             let p = surface.vertices[index].posit;
-            let xyz = [p.x, p.y, p.z];
-            ensure!(xyz.iter().all(|x| x.is_finite()), "non-finite vertex");
-            *id = *ids.entry(xyz.map(f32::to_bits)).or_insert_with(|| {
-                positions.push(xyz);
+            let mid = [p.x, p.y, p.z].map(|v| v as usize);
+            let lo = mid.map(|v| v / 2);
+            let hi = mid.map(|v| v.div_ceil(2));
+            let a = f64::from(sample(lo));
+            let b = f64::from(sample(hi));
+            // Crossings exactly at a grid node also coincide across axes.
+            let key = if a == 0. {
+                lo.map(|v| 2 * v)
+            } else if b == 0. {
+                hi.map(|v| 2 * v)
+            } else {
+                mid
+            };
+            *id = *ids.entry(key).or_insert_with(|| {
+                let t = a / (a - b);
+                let world = |v: usize| f64::from(v as f32 * step - BOUND);
+                positions.push(std::array::from_fn(|i| {
+                    let start = world(lo[i]);
+                    (start + (world(hi[i]) - start) * t) as f32
+                }));
                 (positions.len() - 1) as u32
             });
         }
@@ -64,7 +87,11 @@ pub(super) fn extract(
             faces.push(face);
         }
     }
-    ensure!(!faces.is_empty(), "decoder field has no zero surface");
+    if faces.is_empty() {
+        let min = field.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = field.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        bail!("decoder field has no zero surface (field range [{min}, {max}])");
+    }
     Ok(Part { positions, faces })
 }
 
@@ -188,6 +215,37 @@ mod tests {
             assert!((b[1] - a[1]) * (c[2] - a[2]) > (c[1] - a[1]) * (b[2] - a[2]));
         }
         Ok(())
+    }
+
+    #[test]
+    fn closed_surface_has_two_faces_per_edge() -> Result<()> {
+        let part = extract(24, |points| {
+            Ok(points
+                .iter()
+                .map(|&[x, y, z]| 0.45 - (x - 0.07).powi(2) - (y + 0.12).powi(2) - z * z)
+                .collect())
+        })?;
+        let mut edges = HashMap::new();
+        for [a, b, c] in part.faces {
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                *edges.entry((i.min(j), i.max(j))).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(edges.values().filter(|&&count| count != 2).count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_surface_reports_decoder_range() {
+        let err = extract(8, |points| {
+            Ok(points
+                .iter()
+                .map(|p| if p[0] < 0. { -4. } else { -1. })
+                .collect())
+        })
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("field range [-4, -1]"));
     }
 
     #[test]
