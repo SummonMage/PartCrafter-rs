@@ -1,4 +1,4 @@
-//! CPU inference for the published 21-block PartCrafter model.
+//! Inference for the published 21-block PartCrafter model.
 //! Keep the three checkpoints separate, and materialize only the current
 //! projection from the mapping. In particular, don't promote all weights at once.
 use std::path::Path;
@@ -35,7 +35,7 @@ pub(super) fn linear(w: VarBuilder, x: &Tensor) -> Result<Tensor> {
     {
         x.apply(&Linear::new(weight, None))?
     } else {
-        x.matmul(&weight.t()?)?
+        mage_inference::candle09::matmul(&x, &weight.t()?)?
     };
     let out = if w.contains_tensor("bias") {
         out.broadcast_add(&w.get(out.dim(1)?, "bias")?)?
@@ -65,23 +65,25 @@ pub(super) fn heads(x: &Tensor, channels: usize) -> Result<Tensor> {
         .flatten(0, 1)?)
 }
 
-/// Tile only queries, keeping the softmax over *all* keys, including the
-/// other parts in a global attention layer.
+/// Keep batch/head order when merging the shared attention output.
 pub(super) fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, batch: usize) -> Result<Tensor> {
     let (bh, n, d) = q.dims3()?;
-    let tile = (8_388_608 / (bh * k.dim(1)?)).max(1);
-    let kt = k.t()?;
-    let mut blocks = Vec::new();
-    for start in (0..n).step_by(tile) {
-        let qi = q.narrow(1, start, tile.min(n - start))?.contiguous()?;
-        let scores = qi.matmul(&kt)?.affine((d as f64).sqrt().recip(), 0.)?;
-        blocks.push(ops::softmax_last_dim(&scores)?.matmul(v)?);
-    }
-    Ok(Tensor::cat(&blocks, 1)?
+    ensure!(batch > 0 && bh % batch == 0, "invalid attention batch");
+    Ok(mage_inference::candle09::geometry::head_attention(q, k, v)?
         .reshape((batch, (), n, d))?
         .transpose(1, 2)?
         .contiguous()?
         .flatten(2, 3)?)
+}
+
+#[test]
+fn cross_attention_keeps_parts_and_heads_separate() -> Result<()> {
+    let q = Tensor::zeros((4, 3, 1), DType::F32, &Device::Cpu)?;
+    let v = Tensor::arange(0f32, 8., &Device::Cpu)?.reshape((4, 2, 1))?;
+    let result = sdpa(&q, &v, &v, 2)?.to_vec3::<f32>()?;
+    assert_eq!(result, vec![vec![vec![0.5, 2.5]; 3], vec![vec![4.5, 6.5]; 3]]);
+    assert!(sdpa(&q, &v, &v, 3).is_err());
+    Ok(())
 }
 
 /// The upstream attention processor concatenates the three exported
