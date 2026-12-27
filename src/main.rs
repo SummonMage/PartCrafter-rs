@@ -37,6 +37,7 @@ struct Options {
 
 fn main() -> Result<()> {
     let opts = Options::parse();
+    let _session = mage_inference::runtime::Session::enter().map_err(anyhow::Error::msg)?;
     ensure!((1..=16).contains(&opts.parts), "--parts must be 1..=16");
     ensure!((1..=2048).contains(&opts.tokens), "--tokens must be 1..=2048");
     ensure!(opts.steps > 0, "--steps must be positive");

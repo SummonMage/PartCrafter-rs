@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "executable": "partcrafter",
+  "operations": {
+    "partcrafter.mesh": {
+      "args": ["--image", "@image.png", "--seed", "$seed", "--output", "!result.glb"],
+      "params": {"seed": "u32"}
+    }
+  }
+}

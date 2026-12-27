@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{VarBuilder, ops};
-use mage_inference::noise::Noise;
+use mage_inference::{candle09::Linear, noise::Noise};
 
 use crate::{Options, mesh, vision};
 
@@ -26,7 +26,17 @@ fn open(path: &Path) -> Result<VarBuilder<'static>> {
 pub(super) fn linear(w: VarBuilder, x: &Tensor) -> Result<Tensor> {
     let (batch, n, d) = x.dims3()?;
     let weight = w.get_unchecked("weight")?;
-    let out = x.reshape((batch * n, d))?.matmul(&weight.t()?)?;
+    let x = x.reshape((batch * n, d))?;
+    let name = w.prefix();
+    // Stream only attention and feed-forward weights through optional packing.
+    let out = if name.contains(".attention.") || name.contains(".mlp.") ||
+        name.contains(".ff.net.") || name.ends_with(".to_out.0") ||
+        matches!(name.rsplit('.').next(), Some("to_q" | "to_k" | "to_v"))
+    {
+        x.apply(&Linear::new(weight, None))?
+    } else {
+        x.matmul(&weight.t()?)?
+    };
     let out = if w.contains_tensor("bias") {
         out.broadcast_add(&w.get(out.dim(1)?, "bias")?)?
     } else {
